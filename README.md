@@ -1,97 +1,84 @@
-This is a new [**React Native**](https://reactnative.dev) project, bootstrapped using [`@react-native-community/cli`](https://github.com/react-native-community/cli).
+# pnpm-autolinking-issue
 
-# Getting Started
+Minimal reproduction: **React Native's Android autolinking cache can go permanently stale
+on pnpm projects**, so an installed native module is silently omitted from
+`autolinking.json`. At runtime the module resolves to `null`
+(`Cannot read property 'RNFSFileTypeRegular' of null` for `react-native-fs`).
 
-> **Note**: Make sure you have completed the [Set Up Your Environment](https://reactnative.dev/docs/set-up-your-environment) guide before proceeding.
+- react-native: **0.86.0**
+- @react-native/gradle-plugin: 0.86.0
+- Package manager: **pnpm 10** (`node-linker=hoisted`, see `.npmrc`)
+- New Architecture: enabled (default)
+- Autolinking: plain community (`autolinkLibrariesFromCommand()` in `android/settings.gradle`)
 
-## Step 1: Start Metro
+## Branches
 
-First, you will need to run **Metro**, the JavaScript build tool for React Native.
+| branch | state |
+|---|---|
+| `without-rnfs` (== `main`) | no `react-native-fs`; plain `App.tsx` |
+| `with-rnfs` | declares `react-native-fs` + `App.tsx` imports and uses it |
 
-To start the Metro dev server, run the following command from the root of your React Native project:
+## Requirements
 
-```sh
-# Using npm
-npm start
+- Android SDK (set `ANDROID_HOME`, or have `android/local.properties` with `sdk.dir=`)
+- `pnpm`, `node`, JDK 17
+- No emulator needed — the reproduction is **config-time only** (`./gradlew help`
+  evaluates `settings.gradle`, which runs autolinking; we then inspect the generated
+  `android/build/generated/autolinking/autolinking.json`).
 
-# OR using Yarn
-yarn start
+## Reproduce
+
+```bash
+./reproduce.sh        # exit 1 = bug reproduced, exit 0 = not
 ```
 
-## Step 2: Build and run your app
+What it does (mirrors switching branches with an IDE Gradle sync in between):
 
-With Metro running, open a new terminal window/pane from the root of your React Native project, and use one of the following commands to build and run your Android or iOS app:
+0. `without-rnfs` + install + Gradle configure → `autolinking.json` correctly has no rnfs.
+1. `git checkout with-rnfs` — `package.json` now declares `react-native-fs`, but it is
+   **not installed yet** (`node_modules` still from step 0).
+2. **Gradle configures here, before `pnpm install`** (this is what Android Studio does on
+   branch switch / window focus). The cache sees `package.json` changed, regenerates
+   `autolinking.json` against the stale `node_modules` (→ still no rnfs), and locks in the
+   new SHAs.
+3. `pnpm install` — `react-native-fs` enters `node_modules`; `pnpm-lock.yaml` was already
+   the `with-rnfs` version from the checkout, so the install does not change it, and
+   `package.json` content is unchanged.
+4. Rebuild → cache considered valid → autolinking scan **skipped** → `autolinking.json`
+   still omits `react-native-fs`. An APK built now crashes at import.
 
-### Android
+## Root cause
 
-```sh
-# Using npm
-npm run android
+`@react-native/gradle-plugin` → `ReactSettingsExtension.autolinkLibrariesFromCommand`.
+Two compounding problems:
 
-# OR using Yarn
-yarn android
+1. **Ordering / declared-vs-installed.** `checkAndUpdateLockfiles` writes the new SHA as a
+   side effect of the dirtiness *check* (`isCacheDirty` → line ~130), before the config
+   command runs. The command scans `node_modules` (installed state) while cache validity
+   is keyed on `package.json`/lockfiles (declared state). A Gradle configure in the window
+   between a branch switch and `install` poisons `autolinking.json` and records a SHA that
+   already matches the target `package.json` — so nothing re-triggers it afterward.
+2. **pnpm not covered.** The default `lockFiles` list is
+   `yarn.lock, package-lock.json, package.json, react-native.config.js` — `pnpm-lock.yaml`
+   is absent. On yarn/npm the lockfile changes on install and provides a recovery signal;
+   on pnpm that safety net is gone.
+
+## Which workaround actually fixes it (measured in this repo)
+
+| Workaround | `reproduce.sh` |
+|---|---|
+| none (default) | 🐛 reproduced |
+| track `pnpm-lock.yaml` in `settings.gradle` lockFiles | ❌ still broken |
+| `postinstall` deletes `autolinking.json` | ✅ fixed |
+
+Verify: `./test-workaround.sh lockfiles` and `./test-workaround.sh postinstall`.
+See `FIX.md` for the snippets and why the lockfile-only fix is insufficient for the
+mid-window case.
+
+## Recover a stuck checkout
+
+```bash
+rm -f android/build/generated/autolinking/autolinking.json
 ```
 
-### iOS
-
-For iOS, remember to install CocoaPods dependencies (this only needs to be run on first clone or after updating native deps).
-
-The first time you create a new project, run the Ruby bundler to install CocoaPods itself:
-
-```sh
-bundle install
-```
-
-Then, and every time you update your native dependencies, run:
-
-```sh
-bundle exec pod install
-```
-
-For more information, please visit [CocoaPods Getting Started guide](https://guides.cocoapods.org/using/getting-started.html).
-
-```sh
-# Using npm
-npm run ios
-
-# OR using Yarn
-yarn ios
-```
-
-If everything is set up correctly, you should see your new app running in the Android Emulator, iOS Simulator, or your connected device.
-
-This is one way to run your app — you can also build it directly from Android Studio or Xcode.
-
-## Step 3: Modify your app
-
-Now that you have successfully run the app, let's make changes!
-
-Open `App.tsx` in your text editor of choice and make some changes. When you save, your app will automatically update and reflect these changes — this is powered by [Fast Refresh](https://reactnative.dev/docs/fast-refresh).
-
-When you want to forcefully reload, for example to reset the state of your app, you can perform a full reload:
-
-- **Android**: Press the <kbd>R</kbd> key twice or select **"Reload"** from the **Dev Menu**, accessed via <kbd>Ctrl</kbd> + <kbd>M</kbd> (Windows/Linux) or <kbd>Cmd ⌘</kbd> + <kbd>M</kbd> (macOS).
-- **iOS**: Press <kbd>R</kbd> in iOS Simulator.
-
-## Congratulations! :tada:
-
-You've successfully run and modified your React Native App. :partying_face:
-
-### Now what?
-
-- If you want to add this new React Native code to an existing application, check out the [Integration guide](https://reactnative.dev/docs/integration-with-existing-apps).
-- If you're curious to learn more about React Native, check out the [docs](https://reactnative.dev/docs/getting-started).
-
-# Troubleshooting
-
-If you're having issues getting the above steps to work, see the [Troubleshooting](https://reactnative.dev/docs/troubleshooting) page.
-
-# Learn More
-
-To learn more about React Native, take a look at the following resources:
-
-- [React Native Website](https://reactnative.dev) - learn more about React Native.
-- [Getting Started](https://reactnative.dev/docs/environment-setup) - an **overview** of React Native and how setup your environment.
-- [Learn the Basics](https://reactnative.dev/docs/getting-started) - a **guided tour** of the React Native **basics**.
-- [Blog](https://reactnative.dev/blog) - read the latest official React Native **Blog** posts.
-- [`@facebook/react-native`](https://github.com/facebook/react-native) - the Open Source; GitHub **repository** for React Native.
+(`gradlew clean` tends to fail at configuration on New Arch — see `FIX.md`.)
